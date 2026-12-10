@@ -1,0 +1,636 @@
+"""Malibu provider profile for Hermes Agent.
+
+Malibu (https://malibu.tech) serves uncensored, hardware-attested Intel TDX /
+NVIDIA TEE, and frontier models from one OpenAI-compatible Chat Completions API
+at https://api.malibu.tech/v1.
+
+What this plugin does:
+
+* Registers the ``malibu`` model provider profile (aliases ``malibu-ai``,
+  ``malibu-tech``) at import via ``providers.register_provider`` and adds
+  nothing else (no tools, hooks, middleware, commands, shell calls, or local
+  file access).
+* Reads the live catalog from ``GET {base_url}/models`` (10-minute TTL, cached
+  per ``(base_url, api_key)`` bucket) and filters to active, tool-capable chat
+  models, exposing exact context windows, max output tokens, and per-model
+  supported reasoning efforts.
+* Refuses all HTTP redirects on catalog requests so ``MALIBU_API_KEY`` never
+  leaves the endpoint host, and sends ``Authorization`` headers only over HTTPS
+  or loopback HTTP.
+* Translates Hermes reasoning levels to ``reasoning_effort`` only when supported
+  by the selected model.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, NamedTuple
+
+from providers import register_provider
+from providers.base import ProviderProfile
+
+__version__ = "1.0.0"
+
+logger = logging.getLogger(__name__)
+
+PROVIDER_ID = "malibu"
+API_KEY_ENV = "MALIBU_API_KEY"
+BASE_URL_ENV = "MALIBU_BASE_URL"
+BASE_URL = "https://api.malibu.tech/v1"
+SIGNUP_URL = "https://malibu.tech/console/keys"
+
+CATALOG_TTL_SECONDS = 600.0
+FAILURE_BACKOFF_SECONDS = 30.0
+MAX_CATALOG_BYTES = 4 * 1024 * 1024
+MAX_CACHE_BUCKETS = 32
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_WIRE_EFFORTS: dict[str, str] = {
+    "none": "none",
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+    "ultra": "max",
+}
+
+
+class _ModelMeta(NamedTuple):
+    context_window: int
+    max_output_tokens: int
+    supports_vision: bool
+    supports_reasoning: bool
+    reasoning_efforts: tuple[str, ...]
+
+
+# Verified against GET https://api.malibu.tech/v1/models.
+FALLBACK_METADATA: dict[str, _ModelMeta] = {
+    "zai-org/glm-5.3-flash-uncensored": _ModelMeta(
+        200_000, 65_536, False, True, ("none", "low", "medium", "high", "max")
+    ),
+    "deepseek/deepseek-v4.1-flash": _ModelMeta(
+        1_048_576, 131_072, True, True, ("low", "medium", "high")
+    ),
+    "deepseek/deepseek-v4.1-flash-uncensored": _ModelMeta(
+        1_048_576, 131_072, True, True, ("low", "medium", "high")
+    ),
+    "deepseek/deepseek-v4.1-flash-uncensored-tee": _ModelMeta(
+        1_048_576, 131_072, True, True, ("low", "medium", "high")
+    ),
+    "google/gemini-4-neon": _ModelMeta(
+        1_000_000, 65_536, True, True, ("low", "medium", "high")
+    ),
+    "anthropic/claude-opus-5.5": _ModelMeta(
+        200_000, 64_000, True, True, ("low", "medium", "high")
+    ),
+    "anthropic/claude-sonnet-5.5": _ModelMeta(
+        200_000, 64_000, True, True, ("low", "medium", "high")
+    ),
+    "anthropic/claude-fable-5.2": _ModelMeta(
+        200_000, 64_000, True, True, ("low", "medium", "high")
+    ),
+    "openai/gpt-6.2-astra": _ModelMeta(
+        400_000, 128_000, True, True, ("none", "low", "medium", "high", "xhigh")
+    ),
+    "moonshotai/kimi-k3.1-pro-uncensored": _ModelMeta(
+        1_048_576, 131_072, True, True, ("low", "high", "max")
+    ),
+    "zai-org/glm-5.3-uncensored": _ModelMeta(
+        1_048_576, 131_072, False, True, ("low", "medium", "high")
+    ),
+    "qwen/qwen-4-35b-a3b-uncensored": _ModelMeta(
+        1_048_576, 131_072, True, True, ("none", "low", "high", "xhigh", "max")
+    ),
+    "qwen/qwen3.8-27b": _ModelMeta(
+        1_024_000, 235_929, True, True, ("low", "medium", "high")
+    ),
+}
+
+FALLBACK_MODELS: tuple[str, ...] = tuple(FALLBACK_METADATA.keys())
+
+_ALIAS_TO_PREFERRED: dict[str, str] = {
+    "solstice-ai/glm-5.3-flash-uncensored-mlx-oq4e-dflash2": "zai-org/glm-5.3-flash-uncensored",
+    "glm-5.3-flash-uncensored": "zai-org/glm-5.3-flash-uncensored",
+    "z-ai/glm-5.3-flash-uncensored": "zai-org/glm-5.3-flash-uncensored",
+    "gemini-4-neon": "google/gemini-4-neon",
+    "gpt-6.2-astra": "openai/gpt-6.2-astra",
+    "qwen-4-35b-a3b-uncensored": "qwen/qwen-4-35b-a3b-uncensored",
+    "qwen3.8-27b": "qwen/qwen3.8-27b",
+}
+
+_FALLBACK_BY_KEY: dict[str, _ModelMeta] = {}
+for _mid, _meta in FALLBACK_METADATA.items():
+    _FALLBACK_BY_KEY[_mid] = _meta
+    _FALLBACK_BY_KEY[_mid.lower()] = _meta
+for _alias, _target in _ALIAS_TO_PREFERRED.items():
+    if _target in FALLBACK_METADATA:
+        _FALLBACK_BY_KEY[_alias] = FALLBACK_METADATA[_target]
+
+DEFAULT_AUX_MODEL = "deepseek/deepseek-v4.1-flash"
+PREFERRED_AUX_MODELS: tuple[str, ...] = (
+    "deepseek/deepseek-v4.1-flash",
+    "zai-org/glm-5.3-flash-uncensored",
+    "qwen/qwen3.8-27b",
+)
+
+
+def _secret(name: str) -> str | None:
+    """Read a secret through Hermes's profile-aware scope; fall back to env."""
+    try:
+        from agent.secret_scope import get_secret
+
+        value = get_secret(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    except Exception:  # noqa: BLE001 - optional host scope outside Hermes
+        pass
+    env_val = os.environ.get(name)
+    return env_val.strip() if isinstance(env_val, str) and env_val.strip() else None
+
+
+def _user_agent() -> str:
+    """Return Hermes's published User-Agent, with a plugin-specific fallback."""
+    try:
+        from hermes_cli.version_info import hermes_user_agent
+
+        ua = hermes_user_agent()
+        if isinstance(ua, str) and ua.strip():
+            return ua.strip()
+    except Exception as exc:  # noqa: BLE001 - optional host helper
+        logger.debug("malibu: using fallback user-agent (%s)", type(exc).__name__)
+    return f"hermes-malibu/{__version__}"
+
+
+def _positive_int(value: Any) -> int | None:
+    """Return *value* if strictly a positive int (never a bool)."""
+    return value if type(value) is int and value > 0 else None
+
+
+def _normalize_base_url(base_url: str | None) -> str:
+    raw = (base_url or "").strip()
+    return (raw or BASE_URL).rstrip("/")
+
+
+def _is_safe_http_url(url: str) -> bool:
+    """Allow only http/https URLs with a hostname and no embedded credentials."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("https", "http") or not parsed.hostname:
+        return False
+    return parsed.username is None and parsed.password is None
+
+
+def _can_send_auth(url: str) -> bool:
+    """Permit Authorization header only on HTTPS or loopback HTTP endpoints."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return scheme == "https" or (scheme == "http" and host in _LOOPBACK_HOSTS)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so credentials never follow a redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _preferred_model_id(entry: dict[str, Any]) -> str:
+    """Resolve canonical ID, mapping Solstice GLM-5.3-Flash alias to zai-org/."""
+    raw_id = entry.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return ""
+    model_id = raw_id.strip()
+    aliases = entry.get("aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if isinstance(alias, str) and alias.strip() == "zai-org/glm-5.3-flash-uncensored":
+                return "zai-org/glm-5.3-flash-uncensored"
+    return _ALIAS_TO_PREFERRED.get(model_id.lower(), model_id)
+
+
+def _is_agent_chat_model(entry: dict[str, Any]) -> bool:
+    """True when a catalog entry is an available, tool-capable chat model."""
+    if not _preferred_model_id(entry):
+        return False
+    if entry.get("available") is False:
+        return False
+    caps = entry.get("capabilities")
+    return not (isinstance(caps, dict) and caps.get("tools") is False)
+
+
+def _extract_context_length(entry: dict[str, Any]) -> int | None:
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        for key in ("context_length", "max_context_tokens"):
+            val = _positive_int(caps.get(key))
+            if val is not None:
+                return val
+    for key in ("context_length", "max_context_tokens"):
+        val = _positive_int(entry.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_max_output_tokens(entry: dict[str, Any]) -> int | None:
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        val = _positive_int(caps.get("max_output_tokens"))
+        if val is not None:
+            return val
+    return _positive_int(entry.get("max_output_tokens"))
+
+
+def _extract_efforts(entry: dict[str, Any]) -> tuple[str, ...] | None:
+    caps = entry.get("capabilities")
+    if not isinstance(caps, dict):
+        return None
+    if caps.get("reasoning") is False:
+        return ()
+    raw = caps.get("supported_reasoning_efforts")
+    if isinstance(raw, list):
+        efforts = tuple(str(e).strip() for e in raw if isinstance(e, str) and str(e).strip())
+        return efforts or ()
+    if caps.get("reasoning") is True:
+        return ("low", "medium", "high")
+    return None
+
+
+def _fetch_catalog_entries(
+    base_url: str, api_key: str | None, timeout: float
+) -> list[dict[str, Any]] | None:
+    """Fetch ``GET {base_url}/models`` without following redirects."""
+    url = f"{_normalize_base_url(base_url)}/models"
+    if not _is_safe_http_url(url):
+        return None
+
+    request = urllib.request.Request(url)
+    request.add_header("Accept", "application/json")
+    request.add_header("User-Agent", _user_agent())
+    if api_key and _can_send_auth(url):
+        request.add_header("Authorization", f"Bearer {api_key}")
+
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_CATALOG_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001 - catalog errors must not crash Hermes
+        close = getattr(exc, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+        logger.debug("malibu: catalog fetch failed: %s", type(exc).__name__)
+        return None
+
+    if len(raw) > MAX_CATALOG_BYTES:
+        logger.debug("malibu: catalog response exceeded %d bytes", MAX_CATALOG_BYTES)
+        return None
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.debug("malibu: catalog JSON parse failed: %s", type(exc).__name__)
+        return None
+
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return None
+
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and _preferred_model_id(item)
+    ]
+
+
+class _CatalogSnapshot(NamedTuple):
+    models: tuple[str, ...]
+    by_id: dict[str, dict[str, Any]]
+    fetched_at: float
+
+
+def _build_snapshot(entries: list[dict[str, Any]]) -> _CatalogSnapshot | None:
+    by_id: dict[str, dict[str, Any]] = {}
+    agentic_order: list[str] = []
+    seen_agentic: set[str] = set()
+
+    for entry in entries:
+        preferred = _preferred_model_id(entry)
+        if not preferred:
+            continue
+
+        keys: list[str] = [preferred]
+        raw_id = entry.get("id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            keys.append(raw_id.strip())
+        aliases = entry.get("aliases")
+        if isinstance(aliases, list):
+            for alias in aliases:
+                if isinstance(alias, str) and alias.strip():
+                    keys.append(alias.strip())
+
+        for key in keys:
+            by_id.setdefault(key, entry)
+            by_id.setdefault(key.lower(), entry)
+
+        if _is_agent_chat_model(entry) and preferred not in seen_agentic:
+            seen_agentic.add(preferred)
+            agentic_order.append(preferred)
+
+    if not agentic_order:
+        return None
+
+    featured = [m for m in FALLBACK_MODELS if m in seen_agentic]
+    featured_set = set(featured)
+    remaining = [m for m in agentic_order if m not in featured_set]
+    return _CatalogSnapshot(
+        models=tuple(featured + remaining),
+        by_id=by_id,
+        fetched_at=time.monotonic(),
+    )
+
+
+def _cache_key(base_url: str, api_key: str | None) -> str:
+    norm = _normalize_base_url(base_url)
+    if not api_key:
+        return f"{norm}|anon"
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return f"{norm}|{digest}"
+
+
+class _CatalogCache:
+    """Process-wide TTL catalog cache isolated by ``(base_url, api_key)``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._snapshots: dict[str, _CatalogSnapshot] = {}
+        self._warming: set[str] = set()
+        self._last_failed: dict[str, float] = {}
+
+    def get(
+        self, base_url: str, api_key: str | None, *, allow_stale: bool = False
+    ) -> tuple[_CatalogSnapshot | None, bool]:
+        key = _cache_key(base_url, api_key)
+        with self._lock:
+            snap = self._snapshots.get(key)
+        if snap is None:
+            return None, False
+        fresh = (time.monotonic() - snap.fetched_at) < CATALOG_TTL_SECONDS
+        if fresh:
+            return snap, True
+        return (snap if allow_stale else None), False
+
+    def refresh(
+        self, base_url: str, api_key: str | None, timeout: float = 8.0
+    ) -> _CatalogSnapshot | None:
+        key = _cache_key(base_url, api_key)
+        try:
+            entries = _fetch_catalog_entries(base_url, api_key, timeout)
+            snapshot = _build_snapshot(entries) if entries is not None else None
+            with self._lock:
+                if snapshot is not None:
+                    self._snapshots[key] = snapshot
+                    self._last_failed.pop(key, None)
+                    self._evict_locked()
+                else:
+                    self._last_failed[key] = time.monotonic()
+            return snapshot
+        finally:
+            with self._lock:
+                self._warming.discard(key)
+
+    def _evict_locked(self) -> None:
+        while len(self._snapshots) > MAX_CACHE_BUCKETS:
+            oldest_key = min(
+                self._snapshots, key=lambda k: self._snapshots[k].fetched_at
+            )
+            self._snapshots.pop(oldest_key, None)
+            self._last_failed.pop(oldest_key, None)
+
+    def _warm(self, base_url: str, api_key: str | None) -> None:
+        key = _cache_key(base_url, api_key)
+        now = time.monotonic()
+        with self._lock:
+            if key in self._warming:
+                return
+            last_fail = self._last_failed.get(key)
+            if last_fail is not None and (now - last_fail) < FAILURE_BACKOFF_SECONDS:
+                return
+            self._warming.add(key)
+        threading.Thread(
+            target=self.refresh,
+            args=(base_url, api_key),
+            name="malibu-catalog-warm",
+            daemon=True,
+        ).start()
+
+    def current_snapshot(self, base_url: str) -> _CatalogSnapshot | None:
+        resolved_base = _normalize_base_url(_secret(BASE_URL_ENV) or base_url)
+        api_key = _secret(API_KEY_ENV)
+        snap, fresh = self.get(resolved_base, api_key, allow_stale=True)
+        if not fresh:
+            self._warm(resolved_base, api_key)
+        return snap
+
+    def lookup(self, model: str | None, *, base_url: str) -> dict[str, Any] | None:
+        raw = str(model or "").strip()
+        if not raw:
+            return None
+        snap = self.current_snapshot(base_url)
+        if snap is None:
+            return None
+        return snap.by_id.get(raw) or snap.by_id.get(raw.lower())
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._snapshots.clear()
+            self._last_failed.clear()
+
+
+_CATALOG = _CatalogCache()
+
+
+def _fallback_meta(model: str | None) -> _ModelMeta | None:
+    raw = str(model or "").strip()
+    if not raw:
+        return None
+    return _FALLBACK_BY_KEY.get(raw) or _FALLBACK_BY_KEY.get(raw.lower())
+
+
+def _wire_reasoning_effort(reasoning_config: Any, supported: tuple[str, ...] | None) -> str | None:
+    if not isinstance(reasoning_config, dict):
+        return None
+    if reasoning_config.get("enabled") is False:
+        return None
+    effort = str(reasoning_config.get("effort") or "").strip().lower()
+    if not effort:
+        return None
+    mapped = _WIRE_EFFORTS.get(effort)
+    if not mapped:
+        return None
+    if supported == ():
+        return None
+    if supported and mapped not in supported:
+        for candidate in ("high", "medium", "low"):
+            if candidate in supported:
+                return candidate
+        return supported[-1]
+    return mapped
+
+
+def _supported_kwargs(cls: type, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop ProviderProfile fields an older Hermes build does not define."""
+    try:
+        known = {f.name for f in dataclasses.fields(cls)}
+    except TypeError:  # pragma: no cover
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in known}
+
+
+class MalibuProfile(ProviderProfile):
+    """Malibu OpenAI-compatible router profile."""
+
+    def fetch_models(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout: float = 8.0,
+    ) -> list[str] | None:
+        key = (api_key.strip() if isinstance(api_key, str) else "") or _secret(API_KEY_ENV)
+        caller_base = (base_url or "").strip().rstrip("/")
+        default_base = self.base_url.rstrip("/")
+        if caller_base and caller_base != default_base:
+            url = caller_base
+        else:
+            url = _normalize_base_url(_secret(BASE_URL_ENV) or default_base)
+        snap, fresh = _CATALOG.get(url, key)
+        if not fresh or snap is None:
+            snap = _CATALOG.refresh(url, key, timeout=timeout)
+        return list(snap.models) if snap and snap.models else None
+
+    def invalidate_catalog_cache(self) -> None:
+        _CATALOG.invalidate()
+
+    def get_model_context_length(self, model: str) -> int | None:
+        entry = _CATALOG.lookup(model, base_url=self.base_url)
+        if entry is not None:
+            ctx = _extract_context_length(entry)
+            if ctx is not None:
+                return ctx
+        meta = _fallback_meta(model)
+        return meta.context_window if meta is not None else None
+
+    def get_max_tokens(self, model: str | None) -> int | None:
+        entry = _CATALOG.lookup(model, base_url=self.base_url)
+        if entry is not None:
+            out = _extract_max_output_tokens(entry)
+            if out is not None:
+                return out
+        meta = _fallback_meta(model)
+        return meta.max_output_tokens if meta is not None else self.default_max_tokens
+
+    def resolve_aux_model(self, *, vision: bool = False) -> str:
+        snap = _CATALOG.current_snapshot(self.base_url)
+        if snap is None:
+            return DEFAULT_AUX_MODEL
+        available = set(snap.models)
+        for candidate in PREFERRED_AUX_MODELS:
+            if candidate not in available:
+                continue
+            if vision:
+                entry = snap.by_id.get(candidate) or {}
+                caps = entry.get("capabilities")
+                if isinstance(caps, dict) and caps.get("vision") is False:
+                    continue
+            return candidate
+        return DEFAULT_AUX_MODEL
+
+    def default_reasoning_config(self, model: str | None = None) -> dict | None:
+        return None
+
+    def supported_reasoning_efforts(
+        self, model: str | None
+    ) -> tuple[str, ...] | None:
+        entry = _CATALOG.lookup(model, base_url=self.base_url)
+        if entry is not None:
+            efforts = _extract_efforts(entry)
+            if efforts is not None:
+                return efforts
+        meta = _fallback_meta(model)
+        if meta is not None:
+            return meta.reasoning_efforts if meta.supports_reasoning else ()
+        return None
+
+    def build_api_kwargs_extras(
+        self,
+        *,
+        reasoning_config: dict | None = None,
+        model: str | None = None,
+        **context: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        supported = self.supported_reasoning_efforts(model)
+        effort = _wire_reasoning_effort(reasoning_config, supported)
+        if not effort:
+            return {}, {}
+        return {}, {"reasoning_effort": effort}
+
+
+PROFILE_FIELDS: dict[str, Any] = {
+    "name": PROVIDER_ID,
+    "aliases": ("malibu-ai", "malibu-tech"),
+    "display_name": "Malibu",
+    "description": (
+        "Malibu: OpenAI-compatible router for uncensored, Intel TDX / NVIDIA TEE, "
+        "and frontier models (1M free tokens/day on GLM 5.3 Flash Uncensored)"
+    ),
+    "signup_url": SIGNUP_URL,
+    "env_vars": (API_KEY_ENV, BASE_URL_ENV),
+    "base_url": BASE_URL,
+    "models_url": f"{BASE_URL}/models",
+    "hostname": "api.malibu.tech",
+    "hostnames": ("api.malibu.tech",),
+    "models_dev_id": PROVIDER_ID,
+    "auth_type": "api_key",
+    "api_mode": "chat_completions",
+    "supports_vision": True,
+    "aggregator": True,
+    "catalog_aliases": True,
+    "default_aux_model": DEFAULT_AUX_MODEL,
+    "fallback_models": FALLBACK_MODELS,
+    "model_capabilities": {
+        model_id: {
+            "context_window": meta.context_window,
+            "max_output_tokens": meta.max_output_tokens,
+            "supports_tools": True,
+            "supports_vision": meta.supports_vision,
+            "supports_reasoning": meta.supports_reasoning,
+        }
+        for model_id, meta in FALLBACK_METADATA.items()
+    },
+}
+
+malibu = MalibuProfile(**_supported_kwargs(MalibuProfile, PROFILE_FIELDS))
+
+register_provider(malibu)

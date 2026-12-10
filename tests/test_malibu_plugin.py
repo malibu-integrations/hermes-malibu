@@ -1,0 +1,159 @@
+"""Unit tests for the Malibu Hermes model-provider plugin."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_plugin():
+    registered: list[Any] = []
+
+    providers_mod = types.ModuleType("providers")
+    providers_mod.register_provider = registered.append
+
+    providers_base_mod = types.ModuleType("providers.base")
+
+    @dataclass
+    class ProviderProfile:
+        name: str
+        api_mode: str = "chat_completions"
+        aliases: tuple = ()
+        display_name: str = ""
+        description: str = ""
+        signup_url: str = ""
+        env_vars: tuple = ()
+        base_url: str = ""
+        models_url: str = ""
+        auth_type: str = "api_key"
+        supports_vision: bool = False
+        fallback_models: tuple = ()
+        hostname: str = ""
+        hostnames: tuple = ()
+        models_dev_id: str = ""
+        default_max_tokens: int | None = None
+        default_aux_model: str = ""
+        model_capabilities: dict[str, dict[str, Any]] = field(default_factory=dict)
+        aggregator: bool = False
+        catalog_aliases: bool = False
+
+    providers_base_mod.ProviderProfile = ProviderProfile
+
+    sys.modules["providers"] = providers_mod
+    sys.modules["providers.base"] = providers_base_mod
+
+    spec = importlib.util.spec_from_file_location(
+        "hermes_malibu_test_mod", ROOT / "__init__.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, registered
+
+
+class MalibuPluginTests(unittest.TestCase):
+    def test_registers_malibu_profile(self) -> None:
+        mod, registered = _load_plugin()
+        self.assertEqual(len(registered), 1)
+        profile = registered[0]
+        self.assertEqual(profile.name, "malibu")
+        self.assertEqual(profile.base_url, "https://api.malibu.tech/v1")
+        self.assertEqual(profile.env_vars, ("MALIBU_API_KEY", "MALIBU_BASE_URL"))
+        self.assertIn("zai-org/glm-5.3-flash-uncensored", profile.fallback_models)
+        self.assertIn("deepseek/deepseek-v4.1-flash", profile.fallback_models)
+        self.assertIn("google/gemini-4-neon", profile.fallback_models)
+        self.assertEqual(
+            profile.get_model_context_length("deepseek/deepseek-v4.1-flash"), 1_048_576
+        )
+        self.assertEqual(profile.get_max_tokens("google/gemini-4-neon"), 65_536)
+        mod._CATALOG.invalidate()
+
+    def test_snapshot_filters_and_orders_models(self) -> None:
+        mod, _ = _load_plugin()
+        entries = [
+            {
+                "id": "unavailable/model",
+                "available": False,
+                "capabilities": {"context_length": 128000, "tools": True},
+            },
+            {
+                "id": "no-tools/model",
+                "available": True,
+                "capabilities": {"context_length": 128000, "tools": False},
+            },
+            {
+                "id": "google/gemini-4-neon",
+                "available": True,
+                "capabilities": {
+                    "context_length": 1_000_000,
+                    "max_output_tokens": 65_536,
+                    "reasoning": True,
+                    "supported_reasoning_efforts": ["low", "medium", "high"],
+                    "tools": True,
+                },
+            },
+            {
+                "id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+                "aliases": ["zai-org/glm-5.3-flash-uncensored"],
+                "available": True,
+                "capabilities": {
+                    "context_length": 200_000,
+                    "max_output_tokens": 65_536,
+                    "reasoning": True,
+                    "supported_reasoning_efforts": ["none", "low", "medium", "high", "max"],
+                    "tools": True,
+                },
+            },
+        ]
+        with patch.object(mod, "_fetch_catalog_entries", return_value=entries):
+            models = mod.malibu.fetch_models(api_key="mp_test")
+        self.assertEqual(
+            models,
+            ["zai-org/glm-5.3-flash-uncensored", "google/gemini-4-neon"],
+        )
+        self.assertEqual(
+            mod.malibu.get_model_context_length("zai-org/glm-5.3-flash-uncensored"),
+            200_000,
+        )
+        self.assertEqual(
+            mod.malibu.supported_reasoning_efforts("zai-org/glm-5.3-flash-uncensored"),
+            ("none", "low", "medium", "high", "max"),
+        )
+
+    def test_auth_transport_security_guards(self) -> None:
+        mod, _ = _load_plugin()
+        self.assertTrue(mod._can_send_auth("https://api.malibu.tech/v1/models"))
+        self.assertTrue(mod._can_send_auth("http://localhost:8080/v1/models"))
+        self.assertTrue(mod._can_send_auth("http://127.0.0.1:8080/v1/models"))
+        self.assertFalse(mod._can_send_auth("http://api.malibu.tech/v1/models"))
+        self.assertIsNone(
+            mod._NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example")
+        )
+
+    def test_reasoning_effort_clamping(self) -> None:
+        mod, _ = _load_plugin()
+        extra_body, top = mod.malibu.build_api_kwargs_extras(
+            reasoning_config={"effort": "max"},
+            model="deepseek/deepseek-v4.1-flash",
+        )
+        self.assertEqual(extra_body, {})
+        self.assertEqual(top, {"reasoning_effort": "high"})
+
+        extra_body2, top2 = mod.malibu.build_api_kwargs_extras(
+            reasoning_config={"effort": "none"},
+            model="zai-org/glm-5.3-flash-uncensored",
+        )
+        self.assertEqual(extra_body2, {})
+        self.assertEqual(top2, {"reasoning_effort": "none"})
+
+
+if __name__ == "__main__":
+    unittest.main()

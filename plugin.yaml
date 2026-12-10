@@ -1,0 +1,14 @@
+name: malibu
+kind: model-provider
+version: 1.0.0
+description: Malibu model provider (OpenAI-compatible router for uncensored, Intel TDX / NVIDIA TEE, and frontier models)
+author: Malibu
+requires_hermes: ">=0.22.5"
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env:
+  - name: MALIBU_API_KEY
+    description: Malibu API key (1M free tokens/day on GLM 5.3 Flash Uncensored at https://malibu.tech/console/keys)
+    url: https://malibu.tech/console/keys
+    secret: true
