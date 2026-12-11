@@ -3,18 +3,32 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_plugin():
+class FakeUnscopedSecretError(RuntimeError):
+    """Test double for Hermes's fail-closed UnscopedSecretError."""
+
+
+def _install_secret_scope(get_secret_fn: Callable[[str], str | None]) -> None:
+    agent_mod = types.ModuleType("agent")
+    secret_scope_mod = types.ModuleType("agent.secret_scope")
+    secret_scope_mod.get_secret = get_secret_fn
+    agent_mod.secret_scope = secret_scope_mod
+    sys.modules["agent"] = agent_mod
+    sys.modules["agent.secret_scope"] = secret_scope_mod
+
+
+def _load_plugin(get_secret_fn: Callable[[str], str | None] | None = None):
     registered: list[Any] = []
 
     providers_mod = types.ModuleType("providers")
@@ -49,6 +63,7 @@ def _load_plugin():
 
     sys.modules["providers"] = providers_mod
     sys.modules["providers.base"] = providers_base_mod
+    _install_secret_scope(get_secret_fn or (lambda name: os.environ.get(name)))
 
     spec = importlib.util.spec_from_file_location(
         "hermes_malibu_test_mod", ROOT / "__init__.py"
@@ -153,6 +168,68 @@ class MalibuPluginTests(unittest.TestCase):
         )
         self.assertEqual(extra_body2, {})
         self.assertEqual(top2, {"reasoning_effort": "none"})
+
+    def test_secret_single_profile_reads_via_secret_scope(self) -> None:
+        mod, _ = _load_plugin(lambda name: os.environ.get(name))
+        with patch.dict(
+            os.environ,
+            {
+                "MALIBU_API_KEY": "mp_single_profile_key",
+                "MALIBU_BASE_URL": "https://custom.malibu.example/v1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(mod._secret("MALIBU_API_KEY"), "mp_single_profile_key")
+            self.assertEqual(
+                mod._secret("MALIBU_BASE_URL"), "https://custom.malibu.example/v1"
+            )
+            with patch.object(mod, "_fetch_catalog_entries", return_value=[]) as fetch:
+                mod.malibu.fetch_models()
+            fetch.assert_called_once_with(
+                "https://custom.malibu.example/v1", "mp_single_profile_key", 8.0
+            )
+
+    def test_secret_keyless_routed_profile_does_not_leak_launch_env(self) -> None:
+        # In a multiplexed gateway, a keyless routed profile's secret scope
+        # intentionally returns None even when the launch profile has env vars.
+        mod, _ = _load_plugin(lambda _name: None)
+        with patch.dict(
+            os.environ,
+            {
+                "MALIBU_API_KEY": "mp_launch_profile_secret",
+                "MALIBU_BASE_URL": "https://launch-profile.example/v1",
+            },
+            clear=False,
+        ):
+            self.assertIsNone(mod._secret("MALIBU_API_KEY"))
+            self.assertIsNone(mod._secret("MALIBU_BASE_URL"))
+            with patch.object(mod, "_fetch_catalog_entries", return_value=[]) as fetch:
+                mod.malibu.fetch_models()
+            fetch.assert_called_once_with("https://api.malibu.tech/v1", None, 8.0)
+
+            with patch.object(mod._CATALOG, "_warm") as warm:
+                mod._CATALOG.current_snapshot(mod.malibu.base_url)
+            warm.assert_called_once_with("https://api.malibu.tech/v1", None)
+
+    def test_secret_propagates_fail_closed_error(self) -> None:
+        def fail_closed(name: str) -> str | None:
+            raise FakeUnscopedSecretError(f"no secret scope active for {name}")
+
+        mod, _ = _load_plugin(fail_closed)
+        with patch.dict(
+            os.environ,
+            {
+                "MALIBU_API_KEY": "mp_launch_profile_secret",
+                "MALIBU_BASE_URL": "https://launch-profile.example/v1",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(FakeUnscopedSecretError):
+                mod._secret("MALIBU_API_KEY")
+            with self.assertRaises(FakeUnscopedSecretError):
+                mod.malibu.fetch_models()
+            with self.assertRaises(FakeUnscopedSecretError):
+                mod._CATALOG.current_snapshot(mod.malibu.base_url)
 
 
 if __name__ == "__main__":

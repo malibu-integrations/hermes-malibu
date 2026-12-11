@@ -27,7 +27,6 @@ import dataclasses
 import hashlib
 import json
 import logging
-import os
 import threading
 import time
 import urllib.parse
@@ -145,17 +144,10 @@ PREFERRED_AUX_MODELS: tuple[str, ...] = (
 
 
 def _secret(name: str) -> str | None:
-    """Read a secret through Hermes's profile-aware scope; fall back to env."""
-    try:
-        from agent.secret_scope import get_secret
+    """Read a secret through Hermes's profile-aware secret scope."""
+    from agent.secret_scope import get_secret
 
-        value = get_secret(name)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    except Exception:  # noqa: BLE001 - optional host scope outside Hermes
-        pass
-    env_val = os.environ.get(name)
-    return env_val.strip() if isinstance(env_val, str) and env_val.strip() else None
+    return get_secret(name)
 
 
 def _user_agent() -> str:
