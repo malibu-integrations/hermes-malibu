@@ -606,6 +606,7 @@ DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 DEVICE_HTTP_TIMEOUT_SECONDS = 15.0
 DEVICE_MAX_WAIT_SECONDS = 900.0  # Malibu codes last 10 minutes; never wait past this
 DEVICE_MAX_INTERVAL_SECONDS = 60
+DEVICE_MAX_POLL_FAILURES = 3
 MAX_DEVICE_RESPONSE_BYTES = 64 * 1024
 DEVICE_POOL_SOURCE = "manual:malibu_device"
 KEYS_URL = "https://malibu.tech/console/keys"
@@ -730,6 +731,8 @@ def _device_sign_in(args: Any) -> bool:
             "Browser sign-in needs an https Malibu endpoint; MALIBU_BASE_URL is not one."
         )
     timeout = float(getattr(args, "timeout", None) or DEVICE_HTTP_TIMEOUT_SECONDS)
+    if not timeout > 0:
+        raise SystemExit("--timeout must be a positive number of seconds.")
     label = (getattr(args, "label", None) or "").strip()
     client_name = _device_client_name(label)
 
@@ -764,13 +767,21 @@ def _device_sign_in(args: Any) -> bool:
     deadline = time.monotonic() + expires_in
     poll_body = {"grant_type": DEVICE_GRANT_TYPE, "device_code": device_code}
     result: dict[str, Any] | None = None
+    failures = 0
     try:
         while time.monotonic() < deadline:
             time.sleep(interval)
             try:
                 status, body = _device_post(poll_url, poll_body, timeout)
-            except Exception:  # noqa: BLE001 - transient; keep polling until the deadline
+            except Exception as exc:  # noqa: BLE001 - retry a blip, stop on a lasting failure
+                failures += 1
+                if failures >= DEVICE_MAX_POLL_FAILURES:
+                    raise SystemExit(
+                        f"Lost contact with Malibu while waiting ({type(exc).__name__}). "
+                        "Nothing was saved; run `hermes auth add malibu` again."
+                    ) from None
                 continue
+            failures = 0
             if status == 200:
                 result = body
                 break
@@ -812,9 +823,11 @@ def _device_sign_in(args: Any) -> bool:
             load_pool(PROVIDER_ID).move_entry(entry.id, int(wanted))
         except Exception:  # noqa: BLE001 - placement is best effort
             pass
+    host = (urllib.parse.urlsplit(base).hostname or "").lower()
+    where = KEYS_URL if host == "api.malibu.tech" else "Malibu Console API keys"
     print(
         f'\nHermes is connected to Malibu (credential "{_printable(entry.label, 64)}"). '
-        f"Its key is listed as \"{client_name}\" at {KEYS_URL}, where you can revoke it."
+        f"Its key is listed as \"{client_name}\" in {where}, where you can revoke it."
     )
     return True
 

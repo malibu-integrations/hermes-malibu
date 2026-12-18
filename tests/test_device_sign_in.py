@@ -231,6 +231,29 @@ class DeviceSignInTests(unittest.TestCase):
         self.assertIn("Nothing was saved", out)
         self.assertEqual(self.pool.entries, [])
 
+    def test_lasting_network_failure_stops_and_saves_nothing(self) -> None:
+        calls = {"n": 0}
+        real_post = self.mod._device_post
+
+        def flaky(url: str, payload: dict[str, str], timeout: float):
+            if url.endswith("/start"):
+                return real_post(url, payload, timeout)
+            calls["n"] += 1
+            raise OSError("certificate verify failed")
+
+        with patch.object(self.mod, "_device_post", flaky):
+            result, _ = self.run_add(_args())
+        self.assertIsInstance(result, SystemExit)
+        self.assertIn("Lost contact", str(result.code))
+        self.assertEqual(calls["n"], self.mod.DEVICE_MAX_POLL_FAILURES)
+        self.assertEqual(self.pool.entries, [])
+
+    def test_bad_timeout_is_refused(self) -> None:
+        result, _ = self.run_add(_args(timeout=-1))
+        self.assertIsInstance(result, SystemExit)
+        self.assertIn("--timeout", str(result.code))
+        self.assertEqual(self.gw.requests, [])
+
     def test_plain_http_remote_base_is_refused(self) -> None:
         mod, _ = _load_plugin(lambda name: "http://api.example.com/v1" if name == "MALIBU_BASE_URL" else None)
         _install_pool()
