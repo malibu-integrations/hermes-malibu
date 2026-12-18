@@ -1,6 +1,6 @@
 name: malibu
 kind: model-provider
-version: 1.0.0
+version: 1.1.0
 description: Malibu model provider (OpenAI-compatible router for uncensored, Intel TDX / NVIDIA TEE, and frontier models)
 author: Malibu
 requires_hermes: ">=0.22.5"

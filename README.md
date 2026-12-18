@@ -17,14 +17,22 @@ From the Hermes plugin catalog (once merged) or directly from GitHub:
 hermes plugins install https://github.com/malibu-integrations/hermes-malibu
 ```
 
-Set your API key from [malibu.tech/console/keys](https://malibu.tech/console/keys):
+## Sign in
+
+Sign in through your browser:
+
+```bash
+hermes auth add malibu
+```
+
+Hermes prints a short code and opens `https://malibu.tech/console/connect`. Check that the page shows the same code, then approve it. Hermes saves the API key Malibu issues for it; the key is listed under `hermes-agent` (or your `--label`) in [Console API keys](https://malibu.tech/console/keys), where you can revoke it. Over SSH or with `--no-browser`, open the printed link on any device.
+
+To paste a key instead, create one at [malibu.tech/console/keys](https://malibu.tech/console/keys) and run `hermes auth add malibu --type api-key`, or set it in the environment:
 
 ```bash
 export MALIBU_API_KEY="mp_..."
 hermes --provider malibu
 ```
-
-Or pick Malibu in `hermes model` and enter your key interactively.
 
 ## Featured Models
 
@@ -41,7 +49,10 @@ Or pick Malibu in `hermes model` and enter your key interactively.
 
 ## Security & Disclosure
 
-This plugin registers a single `malibu` model-provider profile at import and adds no tools, hooks, middleware, commands, or background daemons. Catalog queries hit `GET https://api.malibu.tech/v1/models` (or `MALIBU_BASE_URL` when set) with HTTP redirects disabled so `MALIBU_API_KEY` cannot leave the endpoint host.
+This plugin registers a single `malibu` model-provider profile at import and adds no tools, hooks, middleware, commands, or background daemons. It uses the Python standard library only, sends no telemetry, and has no self-updater.
+
+- Catalog queries hit `GET https://api.malibu.tech/v1/models` (or `MALIBU_BASE_URL` when set) with HTTP redirects disabled, so `MALIBU_API_KEY` cannot leave the endpoint host.
+- `hermes auth add malibu` calls `POST /v1/auth/device/start` and `POST /v1/auth/device/poll` on the same host (RFC 8628), over HTTPS only (or loopback HTTP), with redirects disabled. It sends only a client name (`hermes-agent` or your `--label`) and the device code. The issued key goes into Hermes's credential pool and is never printed or logged.
 
 ## Links
 

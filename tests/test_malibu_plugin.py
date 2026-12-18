@@ -58,6 +58,7 @@ def _load_plugin(get_secret_fn: Callable[[str], str | None] | None = None):
         model_capabilities: dict[str, dict[str, Any]] = field(default_factory=dict)
         aggregator: bool = False
         catalog_aliases: bool = False
+        auth_handler: Any = None
 
     providers_base_mod.ProviderProfile = ProviderProfile
 
