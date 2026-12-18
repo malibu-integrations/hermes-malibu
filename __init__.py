@@ -19,6 +19,11 @@ What this plugin does:
   or loopback HTTP.
 * Translates Hermes reasoning levels to ``reasoning_effort`` only when supported
   by the selected model.
+* ``hermes auth add malibu`` signs in through the browser (RFC 8628 device
+  authorization at ``{base_url}/auth/device/*``): it shows a code, opens
+  ``malibu.tech/console/connect``, waits for the buyer to approve, and saves
+  the API key Malibu issues into Hermes's credential pool. Pass ``--api-key``
+  or ``--type api-key`` to paste a key instead; ``MALIBU_API_KEY`` still works.
 """
 
 from __future__ import annotations
@@ -27,16 +32,21 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
+import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+import webbrowser
 from typing import Any, NamedTuple
 
 from providers import register_provider
 from providers.base import ProviderProfile
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 logger = logging.getLogger(__name__)
 
@@ -589,6 +599,255 @@ class MalibuProfile(ProviderProfile):
         return {}, {"reasoning_effort": effort}
 
 
+# ── Browser sign-in: RFC 8628 device authorization ────────────────────────────
+
+DEVICE_CLIENT_NAME = "hermes-agent"
+DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
+DEVICE_HTTP_TIMEOUT_SECONDS = 15.0
+DEVICE_MAX_WAIT_SECONDS = 900.0  # Malibu codes last 10 minutes; never wait past this
+DEVICE_MAX_INTERVAL_SECONDS = 60
+DEVICE_MAX_POLL_FAILURES = 3
+MAX_DEVICE_RESPONSE_BYTES = 64 * 1024
+DEVICE_POOL_SOURCE = "manual:malibu_device"
+KEYS_URL = "https://malibu.tech/console/keys"
+
+_CLIENT_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
+_CONSOLE_BROWSERS = frozenset(
+    {"w3m", "lynx", "links", "links2", "elinks", "www-browser", "browsh"}
+)
+_REMOTE_ENV_VARS = (
+    "SSH_CLIENT", "SSH_TTY", "SSH_CONNECTION", "CODESPACES", "CLOUD_SHELL",
+    "GITPOD_WORKSPACE_ID", "REPL_ID", "AWS_CLOUD9_USER",
+)
+
+
+def _device_client_name(label: str | None) -> str:
+    """Name shown in Console and on the key: Malibu accepts [a-z0-9._-]{1,64}."""
+    raw = (label or "").strip().lower()
+    cleaned = "".join(c if c in _CLIENT_NAME_CHARS else "-" for c in raw)
+    cleaned = cleaned.strip("-._")[:64].rstrip("-._")
+    return cleaned or DEVICE_CLIENT_NAME
+
+
+def _printable(value: Any, limit: int = 300) -> str:
+    """Drop control characters so server text cannot drive the terminal."""
+    text = str(value if value is not None else "")
+    return "".join(c for c in text if c.isprintable())[:limit]
+
+
+def _device_post(url: str, payload: dict[str, str], timeout: float) -> tuple[int, dict[str, Any]]:
+    """POST JSON without following redirects; return (status, JSON object or {})."""
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), method="POST"
+    )
+    request.add_header("Accept", "application/json")
+    request.add_header("Content-Type", "application/json")
+    request.add_header("User-Agent", _user_agent())
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            status, raw = response.status, response.read(MAX_DEVICE_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        try:
+            status, raw = exc.code, exc.read(MAX_DEVICE_RESPONSE_BYTES + 1)
+        finally:
+            exc.close()
+    if len(raw) > MAX_DEVICE_RESPONSE_BYTES:
+        return status, {}
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        body = {}
+    return status, body if isinstance(body, dict) else {}
+
+
+def _error_code(body: dict[str, Any]) -> str:
+    """RFC 6749 ``error`` string, or the Malibu envelope's ``error.code``."""
+    err = body.get("error")
+    if isinstance(err, str):
+        return err
+    if isinstance(err, dict) and isinstance(err.get("code"), str):
+        return err["code"]
+    return ""
+
+
+def _is_remote_session() -> bool:
+    """SSH or a browser-only remote console: the link is printed, not opened."""
+    return any(os.environ.get(var) for var in _REMOTE_ENV_VARS)
+
+
+def _can_open_browser() -> bool:
+    """False when ``webbrowser`` would start a text browser in this terminal."""
+    browser_env = os.environ.get("BROWSER", "")
+    if browser_env and os.path.basename(browser_env.split()[0]) in _CONSOLE_BROWSERS:
+        return False
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or browser_env
+    ):
+        return False
+    try:
+        controller = webbrowser.get()
+    except Exception:  # noqa: BLE001 - no browser at all
+        return False
+    name = getattr(controller, "name", "") or getattr(controller, "basename", "") or ""
+    return os.path.basename(str(name)) not in _CONSOLE_BROWSERS
+
+
+def _open_browser(url: str, no_browser: bool) -> bool:
+    if no_browser or _is_remote_session() or not _can_open_browser():
+        return False
+    try:
+        return bool(webbrowser.open(url, new=2))
+    except Exception:  # noqa: BLE001 - printing the link is enough
+        return False
+
+
+def _verification_link(value: Any) -> str:
+    """Only an https link (or loopback http) from the server is shown or opened."""
+    link = value.strip() if isinstance(value, str) else ""
+    if not link or len(link) > 2048 or not link.isprintable():
+        return ""
+    return link if _is_safe_http_url(link) and _can_send_auth(link) else ""
+
+
+def _pool_api():
+    """Hermes's credential pool, or None on a Hermes without it (paste flow then)."""
+    try:
+        from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential, load_pool
+    except Exception:  # noqa: BLE001 - older Hermes
+        return None
+    return AUTH_TYPE_API_KEY, PooledCredential, load_pool
+
+
+def _device_sign_in(args: Any) -> bool:
+    pool_api = _pool_api()
+    if pool_api is None:
+        return False
+    auth_type_api_key, pooled_credential, load_pool = pool_api
+
+    base = _normalize_base_url(_secret(BASE_URL_ENV) or BASE_URL)
+    start_url, poll_url = f"{base}/auth/device/start", f"{base}/auth/device/poll"
+    if not (_is_safe_http_url(start_url) and _can_send_auth(start_url)):
+        raise SystemExit(
+            "Browser sign-in needs an https Malibu endpoint; MALIBU_BASE_URL is not one."
+        )
+    timeout = float(getattr(args, "timeout", None) or DEVICE_HTTP_TIMEOUT_SECONDS)
+    if not timeout > 0:
+        raise SystemExit("--timeout must be a positive number of seconds.")
+    label = (getattr(args, "label", None) or "").strip()
+    client_name = _device_client_name(label)
+
+    try:
+        status, body = _device_post(start_url, {"client_name": client_name}, timeout)
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"Could not reach Malibu to start sign-in ({type(exc).__name__}).") from None
+    if status == 404:
+        raise SystemExit(
+            "Browser sign-in is not available on this Malibu endpoint yet. Run "
+            "`hermes auth add malibu --type api-key` and paste a key from " + KEYS_URL + "."
+        )
+    if status == 429:
+        raise SystemExit("Too many sign-in attempts from this network. Wait a minute and try again.")
+    device_code = body.get("device_code")
+    user_code = _printable(body.get("user_code"), 32)
+    link = _verification_link(body.get("verification_uri_complete")) or _verification_link(
+        body.get("verification_uri")
+    )
+    if status != 200 or not isinstance(device_code, str) or not device_code or not user_code or not link:
+        raise SystemExit(f"Could not start Malibu sign-in (HTTP {status}).")
+    interval = min(max(_positive_int(body.get("interval")) or 5, 1), DEVICE_MAX_INTERVAL_SECONDS)
+    expires_in = min(float(_positive_int(body.get("expires_in")) or 600), DEVICE_MAX_WAIT_SECONDS)
+
+    print("\nTo connect Hermes to your Malibu account, open:")
+    print(f"  {link}")
+    print(f"and check that the page shows this code: {user_code}")
+    if _open_browser(link, bool(getattr(args, "no_browser", False))):
+        print("(Opened in your browser.)")
+    print("Waiting for you to approve it... (Ctrl+C to cancel)")
+
+    deadline = time.monotonic() + expires_in
+    poll_body = {"grant_type": DEVICE_GRANT_TYPE, "device_code": device_code}
+    result: dict[str, Any] | None = None
+    failures = 0
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(interval)
+            try:
+                status, body = _device_post(poll_url, poll_body, timeout)
+            except Exception as exc:  # noqa: BLE001 - retry a blip, stop on a lasting failure
+                failures += 1
+                if failures >= DEVICE_MAX_POLL_FAILURES:
+                    raise SystemExit(
+                        f"Lost contact with Malibu while waiting ({type(exc).__name__}). "
+                        "Nothing was saved; run `hermes auth add malibu` again."
+                    ) from None
+                continue
+            failures = 0
+            if status == 200:
+                result = body
+                break
+            code = _error_code(body)
+            if code == "authorization_pending" or status >= 500:
+                continue
+            if code == "slow_down" or status == 429:
+                interval = min(interval + 5, DEVICE_MAX_INTERVAL_SECONDS)
+                continue
+            if code == "access_denied":
+                raise SystemExit("Sign-in was denied in Malibu Console. Nothing was saved.")
+            if code in ("expired_token", "invalid_grant"):
+                raise SystemExit("That sign-in code expired. Run `hermes auth add malibu` again.")
+            raise SystemExit(f"Malibu sign-in failed (HTTP {status}).")
+    except KeyboardInterrupt:
+        print("\nCancelled. Nothing was saved.")
+        raise SystemExit(130) from None
+    if result is None:
+        raise SystemExit("Timed out waiting for approval. Run `hermes auth add malibu` again.")
+
+    key = result.get("api_key") or result.get("access_token")
+    if not isinstance(key, str) or not key or len(key) > 512 or not key.isprintable() or " " in key:
+        raise SystemExit("Malibu approved the sign-in but returned no usable key. Nothing was saved.")
+    pool = load_pool(PROVIDER_ID)
+    entry = pooled_credential(
+        provider=PROVIDER_ID,
+        id=uuid.uuid4().hex[:6],
+        label=label or client_name,
+        auth_type=auth_type_api_key,
+        priority=0,
+        source=DEVICE_POOL_SOURCE,
+        access_token=key,
+        base_url=base,
+    )
+    entry = pool.add_entry(entry)
+    wanted = getattr(args, "priority", None)
+    if wanted is not None and hasattr(pool, "move_entry"):
+        try:
+            load_pool(PROVIDER_ID).move_entry(entry.id, int(wanted))
+        except Exception:  # noqa: BLE001 - placement is best effort
+            pass
+    host = (urllib.parse.urlsplit(base).hostname or "").lower()
+    where = KEYS_URL if host == "api.malibu.tech" else "Malibu Console API keys"
+    print(
+        f'\nHermes is connected to Malibu (credential "{_printable(entry.label, 64)}"). '
+        f"Its key is listed as \"{client_name}\" in {where}, where you can revoke it."
+    )
+    return True
+
+
+def auth_handler(action: str, args: Any) -> bool:
+    """``hermes auth <action> malibu``: browser sign-in for ``add``; else Hermes's built-in path.
+
+    ``add`` with ``--api-key`` or ``--type api-key`` keeps the paste flow, and
+    ``status`` / ``logout`` / ``remove`` act on the pooled API-key row as for
+    any API-key provider.
+    """
+    if action != "add":
+        return False
+    if (getattr(args, "api_key", None) or "").strip():
+        return False
+    if str(getattr(args, "auth_type", "") or "").strip().lower() in ("api-key", "api_key"):
+        return False
+    return _device_sign_in(args)
+
+
 PROFILE_FIELDS: dict[str, Any] = {
     "name": PROVIDER_ID,
     "aliases": ("malibu-ai", "malibu-tech"),
@@ -610,6 +869,7 @@ PROFILE_FIELDS: dict[str, Any] = {
     "aggregator": True,
     "catalog_aliases": True,
     "default_aux_model": DEFAULT_AUX_MODEL,
+    "auth_handler": auth_handler,
     "fallback_models": FALLBACK_MODELS,
     "model_capabilities": {
         model_id: {
