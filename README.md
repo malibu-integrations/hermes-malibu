@@ -41,11 +41,22 @@ hermes --provider malibu
 | `zai-org/glm-5.3-flash-uncensored` | 200K | 65K | 1M free tokens/day |
 | `deepseek/deepseek-v4.1-flash` | 1M | 131K | $0.02/$0.12 PAYG; $0.014/$0.105 on Malibu Plans |
 | `deepseek/deepseek-v4.1-flash-uncensored` | 1M | 131K | $0.12/$0.48, BasedBench #4 of 51 (89%, 0 errors) |
-| `deepseek/deepseek-v4.1-flash-uncensored-tee` | 1M | 131K | Hardware-attested Intel TDX / NVIDIA TEE |
+| `deepseek/deepseek-v4.1-flash-uncensored-tee` | 1M | 131K | Hardware-attested Intel TDX / NVIDIA TEE (requires local EHBP proxy) |
 | `google/gemini-4-neon` | 1M | 65K | $1.85/$9.25, zero 5h rolling caps |
 | `anthropic/claude-sonnet-5.5` | 200K | 64K | Vision + tool calling |
 | `openai/gpt-6.2-astra` | 400K | 128K | Vision + reasoning (`none` to `xhigh`) |
 | `moonshotai/kimi-k3.1-pro-uncensored` | 1M | 131K | Uncensored reasoning + tools |
+
+### TEE / EHBP models
+
+`-tee` models require client-sealed RFC 9458 EHBP, so plain HTTPS endpoints cannot call them directly. The plugin hides `-tee` models (and any catalog entry with `capabilities.ehbp` or `capabilities.ehbp_required` set to `true`) from auto-discovery on plain HTTPS. To use them in Hermes, start the local EHBP proxy with `npx @malibu-ai/sdk proxy` and point `MALIBU_BASE_URL` at it:
+
+```bash
+export MALIBU_BASE_URL="http://127.0.0.1:8473/v1"
+hermes --provider malibu
+```
+
+When `MALIBU_BASE_URL` targets a loopback address (`localhost`, `127.0.0.1`, or `::1`), EHBP models stay visible in the catalog.
 
 ## Security & Disclosure
 

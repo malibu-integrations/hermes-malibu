@@ -13,7 +13,10 @@ What this plugin does:
 * Reads the live catalog from ``GET {base_url}/models`` (10-minute TTL, cached
   per ``(base_url, api_key)`` bucket) and filters to active, tool-capable chat
   models, exposing exact context windows, max output tokens, and per-model
-  supported reasoning efforts.
+  supported reasoning efforts. Models that require client-sealed RFC 9458 EHBP
+  (``-tee`` IDs or ``capabilities.ehbp`` / ``capabilities.ehbp_required``) are
+  excluded on plain HTTPS endpoints and shown when ``MALIBU_BASE_URL`` points
+  at a loopback proxy such as ``http://127.0.0.1:8473/v1``.
 * Refuses all HTTP redirects on catalog requests so ``MALIBU_API_KEY`` never
   leaves the endpoint host, and sends ``Authorization`` headers only over HTTPS
   or loopback HTTP.
@@ -46,7 +49,7 @@ from typing import Any, NamedTuple
 from providers import register_provider
 from providers.base import ProviderProfile
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +94,6 @@ FALLBACK_METADATA: dict[str, _ModelMeta] = {
         1_048_576, 131_072, True, True, ("low", "medium", "high")
     ),
     "deepseek/deepseek-v4.1-flash-uncensored": _ModelMeta(
-        1_048_576, 131_072, True, True, ("low", "medium", "high")
-    ),
-    "deepseek/deepseek-v4.1-flash-uncensored-tee": _ModelMeta(
         1_048_576, 131_072, True, True, ("low", "medium", "high")
     ),
     "google/gemini-4-neon": _ModelMeta(
@@ -195,6 +195,15 @@ def _is_safe_http_url(url: str) -> bool:
     return parsed.username is None and parsed.password is None
 
 
+def _is_loopback_base_url(base_url: str) -> bool:
+    """True for safe http/https URLs targeting localhost, 127.0.0.1, or ::1."""
+    if not _is_safe_http_url(base_url):
+        return False
+    parsed = urllib.parse.urlsplit(base_url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in _LOOPBACK_HOSTS
+
+
 def _can_send_auth(url: str) -> bool:
     """Permit Authorization header only on HTTPS or loopback HTTP endpoints."""
     try:
@@ -230,14 +239,31 @@ def _preferred_model_id(entry: dict[str, Any]) -> str:
     return _ALIAS_TO_PREFERRED.get(model_id.lower(), model_id)
 
 
-def _is_agent_chat_model(entry: dict[str, Any]) -> bool:
+def _is_ehbp_only(entry: dict[str, Any]) -> bool:
+    """True when a catalog entry requires client-sealed RFC 9458 EHBP."""
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict) and (
+        caps.get("ehbp_required") is True or caps.get("ehbp") is True
+    ):
+        return True
+    if _preferred_model_id(entry).lower().endswith("-tee"):
+        return True
+    raw_id = entry.get("id")
+    return isinstance(raw_id, str) and raw_id.strip().lower().endswith("-tee")
+
+
+def _is_agent_chat_model(entry: dict[str, Any], *, allow_ehbp: bool = False) -> bool:
     """True when a catalog entry is an available, tool-capable chat model."""
     if not _preferred_model_id(entry):
         return False
     if entry.get("available") is False:
         return False
     caps = entry.get("capabilities")
-    return not (isinstance(caps, dict) and caps.get("tools") is False)
+    if isinstance(caps, dict) and caps.get("tools") is False:
+        return False
+    if not allow_ehbp and _is_ehbp_only(entry):
+        return False
+    return True
 
 
 def _extract_context_length(entry: dict[str, Any]) -> int | None:
@@ -332,7 +358,9 @@ class _CatalogSnapshot(NamedTuple):
     fetched_at: float
 
 
-def _build_snapshot(entries: list[dict[str, Any]]) -> _CatalogSnapshot | None:
+def _build_snapshot(
+    entries: list[dict[str, Any]], *, allow_ehbp: bool = False
+) -> _CatalogSnapshot | None:
     by_id: dict[str, dict[str, Any]] = {}
     agentic_order: list[str] = []
     seen_agentic: set[str] = set()
@@ -356,7 +384,7 @@ def _build_snapshot(entries: list[dict[str, Any]]) -> _CatalogSnapshot | None:
             by_id.setdefault(key, entry)
             by_id.setdefault(key.lower(), entry)
 
-        if _is_agent_chat_model(entry) and preferred not in seen_agentic:
+        if _is_agent_chat_model(entry, allow_ehbp=allow_ehbp) and preferred not in seen_agentic:
             seen_agentic.add(preferred)
             agentic_order.append(preferred)
 
@@ -409,7 +437,12 @@ class _CatalogCache:
         key = _cache_key(base_url, api_key)
         try:
             entries = _fetch_catalog_entries(base_url, api_key, timeout)
-            snapshot = _build_snapshot(entries) if entries is not None else None
+            allow_ehbp = _is_loopback_base_url(_normalize_base_url(base_url))
+            snapshot = (
+                _build_snapshot(entries, allow_ehbp=allow_ehbp)
+                if entries is not None
+                else None
+            )
             with self._lock:
                 if snapshot is not None:
                     self._snapshots[key] = snapshot
