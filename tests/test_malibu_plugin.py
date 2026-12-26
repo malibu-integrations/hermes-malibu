@@ -144,6 +144,94 @@ class MalibuPluginTests(unittest.TestCase):
             ("none", "low", "medium", "high", "max"),
         )
 
+    def test_ehbp_tee_models_filtered_on_plain_https_and_kept_on_loopback(self) -> None:
+        mod, registered = _load_plugin()
+        profile = registered[0]
+        self.assertFalse(any(m.lower().endswith("-tee") for m in mod.FALLBACK_MODELS))
+        self.assertFalse(any(m.lower().endswith("-tee") for m in profile.fallback_models))
+
+        entries = [
+            {
+                "id": "zai-org/glm-5.3-flash-uncensored",
+                "available": True,
+                "capabilities": {"context_length": 200_000, "tools": True},
+            },
+            {
+                "id": "deepseek/deepseek-v4.1-flash-uncensored",
+                "available": True,
+                "capabilities": {"context_length": 1_048_576, "tools": True},
+            },
+            {
+                "id": "deepseek/deepseek-v4.1-flash-uncensored-tee",
+                "available": True,
+                "capabilities": {"context_length": 1_048_576, "tools": True},
+            },
+            {
+                "id": "vendor/model-ehbp-flag",
+                "available": True,
+                "capabilities": {"context_length": 128_000, "tools": True, "ehbp": True},
+            },
+            {
+                "id": "vendor/model-ehbp-required",
+                "available": True,
+                "capabilities": {
+                    "context_length": 128_000,
+                    "tools": True,
+                    "ehbp_required": True,
+                },
+            },
+        ]
+
+        mod._CATALOG.invalidate()
+        with patch.object(mod, "_fetch_catalog_entries", return_value=entries):
+            https_models = mod.malibu.fetch_models(
+                api_key="mp_test", base_url="https://api.malibu.tech/v1"
+            )
+            loopback_models = mod.malibu.fetch_models(
+                api_key="mp_test", base_url="http://127.0.0.1:8473/v1"
+            )
+
+        self.assertEqual(
+            https_models,
+            [
+                "zai-org/glm-5.3-flash-uncensored",
+                "deepseek/deepseek-v4.1-flash-uncensored",
+            ],
+        )
+        self.assertEqual(
+            loopback_models,
+            [
+                "zai-org/glm-5.3-flash-uncensored",
+                "deepseek/deepseek-v4.1-flash-uncensored",
+                "deepseek/deepseek-v4.1-flash-uncensored-tee",
+                "vendor/model-ehbp-flag",
+                "vendor/model-ehbp-required",
+            ],
+        )
+        mod._CATALOG.invalidate()
+
+    def test_is_loopback_base_url(self) -> None:
+        mod, _ = _load_plugin()
+        for url in (
+            "http://127.0.0.1:8473/v1",
+            "http://localhost:8473/v1",
+            "http://[::1]:8473/v1",
+            "https://127.0.0.1:8473/v1",
+            "https://localhost:8473/v1",
+            "https://[::1]:8473/v1",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(mod._is_loopback_base_url(url))
+        for url in (
+            "https://api.malibu.tech/v1",
+            "https://127.0.0.1.evil.example/v1",
+            "ftp://127.0.0.1:8473/v1",
+            "http://user:pass@127.0.0.1:8473/v1",
+            "http://[::1:8473/v1",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(mod._is_loopback_base_url(url))
+
     def test_auth_transport_security_guards(self) -> None:
         mod, _ = _load_plugin()
         self.assertTrue(mod._can_send_auth("https://api.malibu.tech/v1/models"))
