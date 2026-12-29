@@ -1,0 +1,22 @@
+name: malibu-delegate
+kind: standalone
+version: 0.1.0
+description: On-demand Malibu delegation tool for Hermes Agent (keep Claude/GPT/any primary model and delegate uncensored or low-cost turns to Malibu with inline signed receipts)
+author: Malibu
+requires_hermes: ">=0.22.5"
+provides_tools:
+  - malibu_delegate
+provides_hooks: []
+provides_middleware: []
+requires_env:
+  - name: MALIBU_API_KEY
+    description: Malibu API key (create at https://malibu.tech/console/keys)
+    url: https://malibu.tech/console/keys
+    secret: true
+optional_env:
+  - name: MALIBU_BASE_URL
+    description: "Malibu API base URL (default: https://api.malibu.tech/v1; use https://exchange.malibu.tech/v1 or loopback http://127.0.0.1:8473/v1 for local EHBP proxy)"
+    secret: false
+  - name: MALIBU_DELEGATE_MODEL
+    description: "Optional default model override for malibu_delegate"
+    secret: false
