@@ -58,9 +58,21 @@ hermes --provider malibu
 
 When `MALIBU_BASE_URL` targets a loopback address (`localhost`, `127.0.0.1`, or `::1`), EHBP models stay visible in the catalog.
 
+## On-demand delegation (`delegate/`)
+
+If you want to keep Claude, GPT, or another model as your primary Hermes model
+and delegate individual uncensored, low-cost, or free-tier turns to Malibu with
+inline receipt metadata, install the separate standalone tool plugin in
+[`delegate/`](delegate/README.md):
+
+```bash
+cp -r delegate ~/.hermes/plugins/malibu-delegate
+hermes plugins enable malibu-delegate
+```
+
 ## Security & Disclosure
 
-This plugin registers a single `malibu` model-provider profile at import and adds no tools, hooks, middleware, commands, or background daemons. It uses the Python standard library only, sends no telemetry, and has no self-updater.
+The root catalog plugin registers a single `malibu` model-provider profile at import and adds no tools, hooks, middleware, commands, or background daemons. It uses the Python standard library only, sends no telemetry, and has no self-updater. The optional `delegate/` standalone plugin registers only the `malibu_delegate` tool when explicitly installed and enabled (see [`delegate/README.md`](delegate/README.md)).
 
 - Catalog queries hit `GET https://api.malibu.tech/v1/models` (or `MALIBU_BASE_URL` when set) with HTTP redirects disabled, so `MALIBU_API_KEY` cannot leave the endpoint host.
 - `hermes auth add malibu` calls `POST /v1/auth/device/start` and `POST /v1/auth/device/poll` on the same host (RFC 8628), over HTTPS only (or loopback HTTP), with redirects disabled. It sends only a client name (`hermes-agent` or your `--label`) and the device code. The issued key goes into Hermes's credential pool and is never printed or logged.
